@@ -55,6 +55,7 @@ class SlotSnapshot:
     n_prompt_total: int = 0
     n_prompt_cache: int = 0
     is_processing: bool = False
+    id_task: int | None = None
 
     @property
     def in_prefill(self) -> bool:
@@ -72,6 +73,82 @@ class LastRequest:
     cache_tokens: int = 0
     gen_tokens: int = 0
     gen_tps: float = 0.0
+
+
+@dataclass
+class PromptProgress:
+    """Real prefill progress for the current in-flight prompt.
+
+    ``n_prompt_tokens`` on ``/slots`` is the in-progress ``-b`` buffer, which
+    jumps by one batch before ``n_prompt_tokens_processed`` catches up, so it
+    is not the prompt total. The log ``prompt processing ... progress =`` line
+    is ``prompt.n_tokens() / task->n_tokens()`` and is the only fraction with
+    the real total, so it drives the percent here.
+    """
+
+    task_id: int | None = None
+    frac: float = 0.0
+    processed: int = 0
+    total: int = 0
+    tps: float = 0.0
+    finished: bool = False
+
+
+class PromptProgressTracker:
+    """Track the latest prompt-processing log line per slot task.
+
+    Fed from the log events the TUI already parses (``LogEvent.progress`` on
+    ``kind="prefill"``). The in-flight task is the most recent one that has
+    not finished, or the most recent one overall within ``FINISH_HOLD_S``
+    (prefill may end before the final ``progress = 1.00`` line is flushed).
+    """
+
+    FINISH_HOLD_S = 2.0
+
+    def __init__(self) -> None:
+        self._by_task: dict[int, PromptProgress] = {}
+        self._last_update: float | None = None
+        self._next_anon = 0
+
+    def clear(self) -> None:
+        self._by_task.clear()
+        self._last_update = None
+        self._next_anon = 0
+
+    def note(self, task_id: int | None, frac: float, processed: int, tps: float) -> None:
+        if task_id is None:
+            task_id = self._next_anon
+            self._next_anon += 1
+        if not (0.0 <= frac <= 1.0):
+            return
+        if task_id not in self._by_task:
+            self._by_task[task_id] = PromptProgress(
+                task_id=task_id, frac=frac, processed=processed, tps=tps
+            )
+        progress = self._by_task[task_id]
+        progress.frac = max(progress.frac, frac)
+        progress.processed = max(progress.processed, processed)
+        if tps > 0:
+            progress.tps = tps
+        if frac >= 1.0:
+            progress.finished = True
+        if processed > 0:
+            total = round(processed / frac) if 0.0 < frac < 1.0 else processed
+            progress.total = max(progress.total, total)
+        self._last_update = time.monotonic()
+        if len(self._by_task) > 64:
+            for key in list(self._by_task)[: len(self._by_task) - 64]:
+                del self._by_task[key]
+
+    def current(self) -> PromptProgress | None:
+        if not self._by_task:
+            return None
+        now = time.monotonic()
+        if self._last_update is not None and now - self._last_update > self.FINISH_HOLD_S:
+            return None
+        unfinished = [p for p in self._by_task.values() if not p.finished]
+        pool = unfinished or list(self._by_task.values())
+        return max(pool, key=lambda p: p.processed)
 
 
 @dataclass
@@ -101,6 +178,9 @@ def summarize_slots(slots: list | None) -> SlotSnapshot | None:
         snap.n_prompt_processed += int(slot.get("n_prompt_tokens_processed", 0) or 0)
         snap.n_prompt_total += int(slot.get("n_prompt_tokens", 0) or 0)
         snap.n_prompt_cache += int(slot.get("n_prompt_tokens_cache", 0) or 0)
+        task_id = slot.get("id_task")
+        if isinstance(task_id, int) and task_id >= 0:
+            snap.id_task = task_id
 
         next_token = slot.get("next_token")
         if isinstance(next_token, list) and next_token:
@@ -376,6 +456,10 @@ class ThroughputReader:
         self._last_active_t: float | None = None
         self._in_flight: LastRequest | None = None
         self._last_request: LastRequest | None = None
+        self._prompt_progress: PromptProgressTracker | None = None
+
+    def set_prompt_progress(self, tracker: PromptProgressTracker | None) -> None:
+        self._prompt_progress = tracker
 
     def clear(self) -> None:
         self._last_slot_snap = None
@@ -391,6 +475,15 @@ class ThroughputReader:
         busy = live.stage in _ACTIVE_STAGES or (
             slot_snap is not None and slot_snap.is_processing
         )
+        if self._in_flight is not None:
+            # Keep the in-flight recap on the real prompt total while the
+            # request runs; the /slots -b buffer alone would undercount it.
+            if self._prompt_progress is not None:
+                progress = self._prompt_progress.current()
+                if progress is not None and progress.total > 0:
+                    self._in_flight.prompt_tokens = max(
+                        self._in_flight.prompt_tokens, progress.total
+                    )
 
         if live.stage in _ACTIVE_STAGES:
             self._held_stage = live.stage
@@ -416,8 +509,13 @@ class ThroughputReader:
             gen_tps = live.gen_tps if live.stage == "generating" and live.gen_tps > 0 else 0.0
             if self._in_flight is not None and gen_tps <= 0:
                 gen_tps = self._in_flight.gen_tps
+            progress = self._prompt_progress.current() if self._prompt_progress else None
+            if progress is not None and progress.total > 0:
+                prompt_tokens = progress.total
+            else:
+                prompt_tokens = max(live.n_prompt_total, live.n_prompt_processed)
             self._in_flight = LastRequest(
-                prompt_tokens=max(live.n_prompt_total, live.n_prompt_processed),
+                prompt_tokens=prompt_tokens,
                 cache_tokens=live.n_prompt_cache,
                 gen_tokens=live.n_decoded,
                 gen_tps=gen_tps,
@@ -613,33 +711,80 @@ def render_stage_strip(live: LiveThroughput) -> Text:
     return line
 
 
-def _prefill_done(live: LiveThroughput) -> int:
+def _slots_prompt_done(live: LiveThroughput) -> int:
+    """Prompt tokens read per the /slots counters (processed + cache).
+
+    ``n_prompt_tokens`` on ``/slots`` is the in-progress ``-b`` buffer, not
+    the prompt total, so the ratio of these counters must never be shown as
+    a percent; it only bounds the amount between log ``progress =`` lines.
+    """
     done = live.n_prompt_cache + live.n_prompt_processed
-    if live.n_prompt_total > 0:
-        return min(done, live.n_prompt_total)
     return done
 
 
-def render_prefill_progress(live: LiveThroughput, width: int = PREFILL_BAR_WIDTH) -> Text:
+def _prefill_fraction(
+    live: LiveThroughput, progress: PromptProgress | None
+) -> tuple[float | None, int]:
+    """Percent of the real prompt completed, and the processed-token count.
+
+    The percent comes from the log ``progress =`` fraction when available —
+    it is the only figure with the real prompt total. The amount is
+    ``processed + cache`` clamped to the real total. Before the first log
+    line (or after the last, within the finish hold) there is no fraction
+    with the real denominator: ``/slots`` alone is the ``-b`` buffer, which
+    would flash 100% at every batch boundary and rewind, so the bar shows
+    only the amount then.
+    """
+    if progress is not None and progress.total > 0:
+        done = min(progress.processed + live.n_prompt_cache, progress.total)
+        frac = min(1.0, max(0.0, progress.frac))
+        # The log fraction lags the /slots processed counter by up to one
+        # batch. Never display a smaller amount than the slots already
+        # report, or the bar rewinds on every log line.
+        slots_done = min(_slots_prompt_done(live), progress.total)
+        done = max(done, slots_done)
+        if frac >= 1.0:
+            return 1.0, done
+        # If the slots counter is already ahead of the log's processed count,
+        # the true fraction is at least done / total; using it keeps the bar
+        # monotonic between log lines without ever reaching 100% early.
+        if done < progress.total:
+            frac = max(frac, done / progress.total)
+        return min(1.0, frac), done
+    done = _slots_prompt_done(live)
+    return None, done
+
+
+def render_prefill_progress(
+    live: LiveThroughput,
+    progress: PromptProgress | None = None,
+    width: int = PREFILL_BAR_WIDTH,
+) -> Text:
     """Progress bar of prompt tokens read, with cache called out."""
     if width <= 0:
         width = PREFILL_BAR_WIDTH
 
-    total = live.n_prompt_total
-    done = _prefill_done(live)
-    filled = width if total <= 0 and done > 0 else 0
-    if total > 0:
-        filled = min(width, round(width * done / total))
+    frac, done = _prefill_fraction(live, progress)
+    if frac is None:
+        filled = width if done > 0 else 0
+        total: int | None = None
+        pct: int | None = None
+    else:
+        filled = min(width, round(width * frac))
+        total = progress.total if progress is not None else live.n_prompt_total
+        pct = round(100 * frac)
 
     line = Text(no_wrap=True)
     line.append(_PREFILL_BLOCKS[1] * filled, style=ACCENT_STYLE)
     line.append(_PREFILL_BLOCKS[0] * (width - filled), style="dim")
-    if total > 0:
-        pct = round(100 * done / total)
+    if pct is not None:
         line.append(f"  {pct:>3d}%", style=ACCENT_STYLE)
-        line.append(f"  {done:,}/{total:,}", style="dim")
+        if total and total > 0:
+            line.append(f"  {min(done, total):,}/{total:,}", style="dim")
+        else:
+            line.append(f"  {done:,}", style="dim")
     elif done > 0:
-        line.append(f"  {done:,}", style=ACCENT_STYLE)
+        line.append(f"  {done:,}", style="dim")
     if live.prompt_tps > 0:
         line.append(f"  {fmt_compact_tps(live.prompt_tps)}", style="dim")
     if live.n_prompt_cache > 0:

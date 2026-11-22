@@ -11,6 +11,8 @@ from tui.data.stats import Metrics
 from tui.data.throughput_history import (
     LastRequest,
     LiveThroughput,
+    PromptProgress,
+    PromptProgressTracker,
     SPARKLINE_WIDTH,
     ThroughputHistory,
     ThroughputReader,
@@ -19,6 +21,7 @@ from tui.data.throughput_history import (
     format_avg_line,
     format_last_request,
     live_tps_from_metrics,
+    _prefill_fraction,
     render_prefill_progress,
     render_stage_strip,
     render_tps_sparkline,
@@ -291,7 +294,10 @@ class ThroughputHistoryTests(unittest.TestCase):
         self.assertIn("GENERATE", rendered)
         self.assertNotIn("PREFILL", rendered)
 
-    def test_prefill_progress_includes_cache(self) -> None:
+    def test_prefill_progress_without_log_shows_amount_only(self) -> None:
+        # No log progress available: /slots alone is the -b buffer (it would
+        # flash 100% at every batch boundary), so the bar shows the amount
+        # without a percent until the first log progress line arrives.
         live = LiveThroughput(
             stage="prefill",
             prompt_tps=3800.0,
@@ -301,10 +307,91 @@ class ThroughputHistoryTests(unittest.TestCase):
             source="slots",
         )
         rendered = render_text(render_prefill_progress(live))
-        self.assertIn("3,631/4,096", rendered)
+        self.assertIn("3,631", rendered)
+        self.assertNotIn("%", rendered)
+        self.assertNotIn("4,096", rendered)
         self.assertIn("cache 1,200", rendered)
         self.assertIn("3.8k t/s", rendered)
         self.assertTrue(any(ch in rendered for ch in "█░"))
+
+    def test_prefill_progress_uses_log_fraction(self) -> None:
+        # The /slots buffer shows 4,098/8,196 (50% of the batch buffer) right
+        # after the first -b batch decodes, but the log progress line says
+        # 0.19 of the real 22,025-token prompt. The bar must follow the log.
+        live = LiveThroughput(
+            stage="prefill",
+            prompt_tps=384.0,
+            n_prompt_processed=4098,
+            n_prompt_total=8196,
+            n_prompt_cache=0,
+            source="slots",
+        )
+        progress = PromptProgress(task_id=1, frac=0.19, processed=4098, total=21568, tps=384.0)
+        rendered = render_text(render_prefill_progress(live, progress))
+        self.assertIn("  19%", rendered)
+        self.assertIn("4,098/21,568", rendered)
+        self.assertNotIn("8,196", rendered)
+
+    def test_prefill_progress_never_rewinds_across_batch_fills(self) -> None:
+        # Replay of the 22k capture: the /slots buffer grows 4098 -> 8196 ->
+        # 12294 while processed lags; the log fraction is monotonic. The old
+        # formula flashed 100% then dropped to 50/67/75/80%; the meter must
+        # never show a lower percent or amount than the previous tick.
+        live = LiveThroughput(
+            stage="prefill",
+            prompt_tps=384.0,
+            n_prompt_cache=0,
+            source="slots",
+        )
+        # (n_prompt_processed, n_prompt_total buffer, log line or None)
+        # The first log line (0.19 at 4,096) lands ~5s after the first batch
+        # completes, so the early ticks run with no log progress at all.
+        ticks = [
+            (0, 4098, None),
+            (4098, 4098, None),  # old meter: 100% flash
+            (4098, 8196, None),  # old meter: 50%
+            (8196, 8196, (0.37, 8196)),
+            (8196, 12294, (0.37, 8196)),  # old meter: 67%
+            (12294, 12294, (0.56, 12294)),
+            (12294, 16392, (0.56, 12294)),  # old meter: 75%
+            (16392, 20490, (0.74, 16392)),  # old meter: 80%
+            (20490, 20490, (0.93, 20490)),
+            (20490, 21509, (0.93, 20490)),
+            # Final -b fill: the log shows 21,581 processed (98%); the /slots
+            # counters lag behind the log, as they do every batch.
+            (21581, 21581, (0.98, 21581)),
+            (22021, 22021, (1.0, 22021)),
+        ]
+        tracker = PromptProgressTracker()
+        pcts: list[int] = []
+        amounts: list[int] = []
+        for processed, total, log in ticks:
+            live.n_prompt_processed = processed
+            live.n_prompt_total = total
+            tracker.clear()
+            if log is not None:
+                tracker.note(None, log[0], log[1], 384.0)
+            progress = tracker.current()
+            frac_used, done = _prefill_fraction(live, progress)
+            pcts.append(round(100 * frac_used) if frac_used is not None else 0)
+            amounts.append(done)
+            # Sanity: the rendered bar agrees with the fraction it was built
+            # from, and the -b buffer is never the displayed denominator.
+            plain = render_text(render_prefill_progress(live, progress))
+            if frac_used is not None:
+                self.assertIn(f"{pcts[-1]:>3d}%", plain)
+                if progress is not None and progress.total != total:
+                    self.assertNotIn(f"/{total:,}", plain)
+            else:
+                # No log line yet: amount only, no percent.
+                self.assertNotIn("%", plain)
+        self.assertEqual(pcts, sorted(pcts), f"percent must be monotonic: {pcts}")
+        self.assertEqual(amounts, sorted(amounts), f"amount must be monotonic: {amounts}")
+        self.assertEqual(pcts[0], 0)
+        self.assertEqual(pcts[-1], 100)
+        # The 100% flash at the first batch boundary (4,098/4,098 buffer) must
+        # be gone: no 100% before the final tick.
+        self.assertEqual([p for p in pcts if p == 100], [100])
 
     def test_format_last_request_recap(self) -> None:
         line = format_last_request(
@@ -312,6 +399,57 @@ class ThroughputHistoryTests(unittest.TestCase):
         )
         assert line is not None
         self.assertIn("last: 4,096 prompt cache 29% · 142 gen @ 41 t/s", line.plain)
+
+    def test_prompt_progress_tracker_derives_total_and_keeps_max(self) -> None:
+        tracker = PromptProgressTracker()
+        tracker.note(7, 0.19, 4098, 384.0)
+        tracker.note(7, 0.19, 4098, 384.0)  # duplicate line, must not regress
+        progress = tracker.current()
+        assert progress is not None
+        self.assertEqual(progress.frac, 0.19)
+        self.assertEqual(progress.processed, 4098)
+        # 4098 / 0.19 -> 21,568, the real task total (not the 4,098 buffer).
+        self.assertEqual(progress.total, 21568)
+        self.assertFalse(progress.finished)
+
+    def test_prompt_progress_tracker_finishes_at_one(self) -> None:
+        tracker = PromptProgressTracker()
+        tracker.note(7, 0.98, 21581, 384.0)
+        tracker.note(7, 1.0, 22025, 384.0)
+        progress = tracker.current()
+        assert progress is not None
+        self.assertTrue(progress.finished)
+        self.assertEqual(progress.total, 22025)
+
+    def test_prompt_progress_tracker_expires_after_hold(self) -> None:
+        tracker = PromptProgressTracker()
+        tracker.FINISH_HOLD_S = 0.0
+        tracker.note(7, 0.5, 1000, 384.0)
+        import time as _time
+
+        _time.sleep(0.01)
+        self.assertIsNone(tracker.current())
+
+    def test_prompt_progress_tracker_prefers_furthest_unfinished(self) -> None:
+        tracker = PromptProgressTracker()
+        tracker.note(1, 0.98, 21581, 384.0)  # previous task still running
+        tracker.note(2, 0.19, 4098, 384.0)  # new task just started
+        progress = tracker.current()
+        assert progress is not None
+        # Both unfinished: the one furthest along is the current display.
+        self.assertEqual(progress.task_id, 1)
+        self.assertEqual(progress.frac, 0.98)
+
+    def test_prompt_progress_tracker_prefers_unfinished_over_finished(self) -> None:
+        # The finished task has a larger processed count; it must not be
+        # shown while an unfinished task is still in flight.
+        tracker = PromptProgressTracker()
+        tracker.note(1, 1.0, 4098, 384.0)  # previous task, finished
+        tracker.note(2, 0.19, 3000, 384.0)  # new task just started
+        progress = tracker.current()
+        assert progress is not None
+        self.assertEqual(progress.task_id, 2)
+        self.assertEqual(progress.frac, 0.19)
 
     def test_throughput_reader_freezes_last_request(self) -> None:
         reader = ThroughputReader()
@@ -335,10 +473,38 @@ class ThroughputHistoryTests(unittest.TestCase):
         live_idle = reader.update(idle, [])
         self.assertEqual(live_idle.stage, "idle")
         assert live_idle.last_request is not None
+        # No log progress available: recap falls back to the /slots buffer.
         self.assertEqual(live_idle.last_request.prompt_tokens, 4096)
         self.assertEqual(live_idle.last_request.cache_tokens, 1200)
         self.assertEqual(live_idle.last_request.gen_tokens, 142)
         self.assertAlmostEqual(live_idle.last_request.gen_tps, 41.0)
+
+    def test_throughput_reader_last_request_uses_log_total(self) -> None:
+        # The /slots buffer (4,096) undercounts the real prompt (22,025); the
+        # recap must use the log-derived total when available.
+        reader = ThroughputReader()
+        reader.PHASE_HOLD_S = 0.0
+        tracker = PromptProgressTracker()
+        tracker.note(None, 1.0, 22021, 384.0)
+        reader.set_prompt_progress(tracker)
+        busy = Metrics(requests_processing=1)
+        idle = Metrics(requests_processing=0)
+        slots = [
+            {
+                "is_processing": True,
+                "n_prompt_tokens": 4096,
+                "n_prompt_tokens_processed": 2896,
+                "n_prompt_tokens_cache": 1200,
+                "next_token": [{"n_decoded": 142}],
+                "tg_tps": 41.0,
+            }
+        ]
+        reader.update(busy, slots)
+        live_idle = reader.update(idle, [])
+        assert live_idle.last_request is not None
+        self.assertEqual(live_idle.last_request.prompt_tokens, 22021)
+        self.assertEqual(live_idle.last_request.cache_tokens, 1200)
+        self.assertEqual(live_idle.last_request.gen_tokens, 142)
 
     def test_throughput_reader_tracks_state(self) -> None:
         reader = ThroughputReader()

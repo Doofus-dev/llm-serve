@@ -20,6 +20,7 @@ from tui.data.settings import log_verbosity_label
 from tui.data.stats import Metrics
 from tui.data.throughput_history import (
     LiveThroughput,
+    PromptProgress,
     SPARKLINE_WIDTH,
     fmt_compact_tps,
     format_avg_line,
@@ -286,6 +287,7 @@ class StatusPanel(Vertical):
     next_log_verbosity: reactive[int] = reactive(4)
     metrics: reactive[Metrics | None] = reactive(None)
     live_throughput: reactive[LiveThroughput | None] = reactive(None)
+    prompt_progress: reactive[PromptProgress | None] = reactive(None)
     gen_tps_history: reactive[list[float]] = reactive([])
     gpu: reactive[GPUStats | None] = reactive(None)
     props: reactive[dict | None] = reactive(None)
@@ -360,6 +362,9 @@ class StatusPanel(Vertical):
         self._refresh_body()
 
     def watch_live_throughput(self) -> None:
+        self._refresh_body()
+
+    def watch_prompt_progress(self) -> None:
         self._refresh_body()
 
     def watch_gen_tps_history(self) -> None:
@@ -465,7 +470,7 @@ class StatusPanel(Vertical):
             history = self.gen_tps_history
             throughput.append(render_stage_strip(live))
             if live.stage == "prefill":
-                throughput.append(render_prefill_progress(live))
+                throughput.append(render_prefill_progress(live, self.prompt_progress))
             elif live.stage == "generating":
                 throughput.append(format_generation_speed(gen))
             elif live.stage == "queued":

@@ -95,9 +95,37 @@ class DashboardTests(unittest.TestCase):
 
         self.assertIn("PREFILL", rendered)
         self.assertIn("CACHE", rendered)
-        self.assertIn("3,631/4,096", rendered)
+        # No log progress yet: the bar shows the amount without a percent
+        # (the /slots buffer alone would flash 100% at batch boundaries).
+        self.assertIn("3,631", rendered)
+        self.assertNotIn("4,096", rendered)
         self.assertIn("waiting on generate", rendered)
         self.assertNotIn("3800", rendered)
+
+    def test_status_panel_prefill_phase_uses_log_progress(self) -> None:
+        from tui.data.throughput_history import PromptProgress
+
+        panel = StatusPanel()
+        panel.metrics = Metrics(requests_processing=1, prompt_tokens_seconds=80.0)
+        panel.live_throughput = LiveThroughput(
+            gen_tps=0.0,
+            prompt_tps=384.0,
+            source="slots",
+            stage="prefill",
+            n_prompt_processed=4098,
+            n_prompt_total=8196,
+            n_prompt_cache=0,
+        )
+        panel.prompt_progress = PromptProgress(
+            task_id=1, frac=0.19, processed=4098, total=21568, tps=384.0
+        )
+
+        rendered = render_text(panel.render())
+
+        self.assertIn("PREFILL", rendered)
+        self.assertIn("  19%", rendered)
+        self.assertIn("4,098/21,568", rendered)
+        self.assertNotIn("8,196", rendered)
 
     def test_status_panel_shows_last_request_when_idle(self) -> None:
         panel = StatusPanel()

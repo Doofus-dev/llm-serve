@@ -12,6 +12,7 @@ from textual.app import ComposeResult
 from textual.widgets import Static
 
 from tui.data.server_log import LogEvent, LogTailer, is_unformatted_event, render_event
+from tui.data.throughput_history import PromptProgressTracker
 from tui.paths import MAX_LOG_EVENTS
 
 
@@ -36,6 +37,7 @@ class LogPanel(RichLog):
         )
         self._tailer = LogTailer()
         self._polled_path: Path | None = None
+        self._prompt_progress = PromptProgressTracker()
         self._events: list[LogEvent] = []
         self._show_info = False
         self._empty_shown = False
@@ -43,6 +45,11 @@ class LogPanel(RichLog):
         self._line_count_label: str | None = None
         self._unseen = 0
         self._has_error = False
+
+    @property
+    def prompt_progress(self) -> PromptProgressTracker:
+        """Real prefill progress from the log ``progress =`` lines."""
+        return self._prompt_progress
 
     def compose(self) -> ComposeResult:
         yield Static("LOGS", classes="card-title", id="logs-title")
@@ -121,6 +128,7 @@ class LogPanel(RichLog):
         if self._polled_path != path:
             self._polled_path = path
             self._tailer.reset()
+            self._prompt_progress.clear()
             self._events.clear()
             self._last_strip_count = 0
             self._empty_shown = False
@@ -129,6 +137,7 @@ class LogPanel(RichLog):
             new_events, full_reload = self._tailer.poll(path)
         except OSError as e:
             self._tailer.reset()
+            self._prompt_progress.clear()
             self._events.clear()
             self._last_strip_count = 0
             self.clear()
@@ -145,14 +154,23 @@ class LogPanel(RichLog):
                 self._empty_shown = True
             return
 
-        if full_reload:
-            self._events = list(new_events[-MAX_LOG_EVENTS:])
-            self._rerender(follow=True)
-            return
+        for event in new_events:
+            if event.kind == "prefill" and event.progress is not None:
+                self._prompt_progress.note(
+                    event.id_task,
+                    event.progress,
+                    event.prompt_tokens or 0,
+                    event.prompt_tps or 0.0,
+                )
 
         if not new_events:
             if not self._events and not self._empty_shown:
                 self._show_empty()
+            return
+
+        if full_reload:
+            self._events = list(new_events[-MAX_LOG_EVENTS:])
+            self._rerender(follow=True)
             return
 
         follow = self._should_follow()

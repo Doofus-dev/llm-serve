@@ -76,6 +76,7 @@ from tui.data.settings import (
 )
 from tui.data.stats import ServerClient
 from tui.data.throughput_history import (
+    PromptProgressTracker,
     ThroughputHistory,
     ThroughputReader,
     baseline_speed,
@@ -162,6 +163,8 @@ class LLMServeApp(App):
         self._focused_param: str | None = None
         self._gen_history = ThroughputHistory(max_samples=METRICS_HISTORY_SAMPLES)
         self._throughput_reader = ThroughputReader()
+        self._prompt_progress = PromptProgressTracker()
+        self._throughput_reader.set_prompt_progress(self._prompt_progress)
         self.register_theme(
             Theme(
                 name="llm-serve",
@@ -653,8 +656,10 @@ class LLMServeApp(App):
                 if not alive or switched:
                     self._gen_history.clear()
                     self._throughput_reader.clear()
+                    self._prompt_progress.clear()
                     panel.gen_tps_history = []
                     panel.live_throughput = None
+                    panel.prompt_progress = None
                     panel.metrics = None
                     panel.props = None
                 panel.pid_info = info if alive else None
@@ -731,6 +736,15 @@ class LLMServeApp(App):
                 panel.live_throughput = live
                 self._gen_history.push(sample_tps_for_history(live))
                 panel.gen_tps_history = self._gen_history.samples
+                if panel.pid_info and panel.pid_info.alive:
+                    try:
+                        tracker = self.query_one(LogPanel).prompt_progress
+                    except (QueryError, NoMatches):
+                        tracker = None
+                    if tracker is not None:
+                        progress = tracker.current()
+                        if progress is not None:
+                            panel.prompt_progress = progress
             if panel.props is None:
                 panel.props = await self.client.props()
             self._record_baseline(panel)
