@@ -215,6 +215,7 @@ class RequestRecapTests(unittest.TestCase):
         self.assertEqual(len(progress), 1)
         self.assertEqual(progress[0].count, 2)
         self.assertEqual(progress[0].prompt_tokens, 8192)
+        self.assertEqual(progress[0].id_task, 36)
         self.assertIn("8192 tok", progress[0].message.replace(",", ""))
         gen = [event for event in events if event.kind == "generate"]
         self.assertEqual(len(gen), 1)

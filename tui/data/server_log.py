@@ -160,6 +160,7 @@ class LogEvent:
     family: str | None = None
     replace_last: bool = False
     progress: float | None = None
+    id_task: int | None = None
     ckpt_index: int | None = None
     ckpt_of: int | None = None
     ckpt_mib: float | None = None
@@ -696,6 +697,7 @@ class LogAggregator:
             pending.gen_tps = event.gen_tps
             pending.context_tokens = event.context_tokens
             pending.progress = event.progress
+            pending.id_task = event.id_task
             pending.ckpt_index = event.ckpt_index
             pending.ckpt_of = event.ckpt_of
             pending.ckpt_mib = event.ckpt_mib
@@ -729,6 +731,7 @@ class LogAggregator:
             tokens = int(progress.group(1))
             pct = float(progress.group(2))
             tps = float(progress.group(3))
+            task = re.search(r"\|\s*task\s+(\d+)", body)
             return LogEvent(
                 kind="prefill",
                 label="prefill",
@@ -742,6 +745,7 @@ class LogAggregator:
                 prompt_tokens=tokens,
                 prompt_tps=tps,
                 progress=pct,
+                id_task=int(task.group(1)) if task else None,
             )
         gen = _N_GEN.search(body)
         if gen:
