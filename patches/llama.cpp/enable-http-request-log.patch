@@ -1,14 +1,11 @@
-diff --git i/tools/server/server-http.cpp w/tools/server/server-http.cpp
-index 2ec137aa0..86c2a4588 100644
---- i/tools/server/server-http.cpp
-+++ w/tools/server/server-http.cpp
-@@ -27,15 +27,28 @@ server_http_context::server_http_context()
+diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -54,15 +54,26 @@
+     }
+ }
  
- server_http_context::~server_http_context() = default;
- 
-+static bool is_loopback_addr(const std::string & addr) {
-+    return addr == "127.0.0.1" || addr == "::1" || addr == "localhost";
-+}
++static bool addr_is_loopback(const std::string & addr);
 +
 +static bool is_frequent_poll_path(const std::string & path) {
 +    return path == "/health"
@@ -35,11 +32,11 @@ index 2ec137aa0..86c2a4588 100644
 +    if (is_frequent_poll_path(req.path)) {
 +        return;
 +    }
-+    if (is_loopback_addr(req.remote_addr) && req.method == "GET") {
++    if (addr_is_loopback(req.remote_addr) && req.method == "GET") {
          return;
      }
  
-@@ -124,7 +137,7 @@ bool server_http_context::init(const common_params & params) {
+@@ -265,7 +276,7 @@
  #endif
  
      srv->set_default_headers({{"Server", "llama.cpp"}});

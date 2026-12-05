@@ -322,8 +322,13 @@ llama_fetch_status() {
         fi
     fi
 
-    # --timeout=15 prevents an indefinite hang on offline or slow machines.
-    git -C "${LLAMA_DIR}" fetch --quiet --timeout=15 origin HEAD 2>/dev/null || return 1
+    # This git has no fetch --timeout. Bound the hang with coreutils timeout.
+    mkdir -p "$(dirname "$fetch_marker")"
+    if command -v timeout &>/dev/null; then
+        timeout 20 git -C "${LLAMA_DIR}" fetch --quiet origin HEAD 2>/dev/null || return 1
+    else
+        git -C "${LLAMA_DIR}" fetch --quiet origin HEAD 2>/dev/null || return 1
+    fi
     date +%s > "$fetch_marker"
 
     _LLAMA_REMOTE_HEAD="$(git -C "${LLAMA_DIR}" rev-parse FETCH_HEAD 2>/dev/null || true)"
@@ -338,7 +343,7 @@ llama_fetch_status() {
 }
 
 llama_pull_upstream() {
-    git -C "${LLAMA_DIR}" pull --ff-only
+    git -C "${LLAMA_DIR}" pull --ff-only --quiet
 }
 
 llama_wipe_build() {
@@ -373,14 +378,21 @@ llama_serve_root() {
     cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd
 }
 
-# Re-apply llm-serve patches after llama.cpp pull/rebuild. Idempotent.
-# If a patch fails to apply cleanly (upstream changed surrounding code),
-# falls back to `git apply --3way` which creates a merge commit with
-# conflict markers the user can resolve manually.
+# Override with LLAMA_PATCH_DIR in tests. Production patches live in the repo.
+llama_patch_dir() {
+    if [[ -n "${LLAMA_PATCH_DIR:-}" ]]; then
+        echo "${LLAMA_PATCH_DIR}"
+        return 0
+    fi
+    echo "$(llama_serve_root)/patches/llama.cpp"
+}
+
+# Re-apply llm-serve patches onto a clean llama.cpp tree. Idempotent.
+# A patch that does not apply is left unapplied: no conflict markers in the
+# llama.cpp checkout. Refresh the file under patches/llama.cpp/ instead.
 llama_apply_local_patches() {
-    local root patch_dir patch
-    root="$(llama_serve_root)"
-    patch_dir="${root}/patches/llama.cpp"
+    local patch_dir patch
+    patch_dir="$(llama_patch_dir)"
     [[ -d "$patch_dir" && -d "${LLAMA_DIR}/.git" ]] || return 0
     for patch in "$patch_dir"/*.patch; do
         [[ -f "$patch" ]] || continue
@@ -390,18 +402,131 @@ llama_apply_local_patches() {
         if git -C "$LLAMA_DIR" apply "$patch" 2>/dev/null; then
             continue
         fi
-        # Clean apply failed — try three-way merge as a fallback.
-        # This creates conflict markers the user must resolve manually.
-        if git -C "$LLAMA_DIR" apply --3way "$patch" 2>/dev/null; then
-            echo "warning: $(basename "$patch") applied with --3way (check for conflicts)" >&2
-            continue
-        fi
         echo "failed to apply $(basename "$patch") to llama.cpp" >&2
-        echo "  The patch may target an older upstream commit. Try:" >&2
-        echo "    1. git -C ${LLAMA_DIR} apply --3way patches/llama.cpp/$(basename "$patch")" >&2
-        echo "    2. Manually apply the changes and rebuild" >&2
+        echo "  The patch targets a different upstream than this checkout." >&2
+        echo "  llama.cpp was left unchanged by this patch. Refresh" >&2
+        echo "  patches/llama.cpp/$(basename "$patch") in llm-serve, then rebuild." >&2
         return 1
     done
+}
+
+# Undo patches that are currently applied, so pull --ff-only sees a clean tree.
+llama_reverse_known_patches() {
+    local patch_dir patch
+    patch_dir="$(llama_patch_dir)"
+    [[ -d "$patch_dir" && -d "${LLAMA_DIR}/.git" ]] || return 0
+    for patch in "$patch_dir"/*.patch; do
+        [[ -f "$patch" ]] || continue
+        if git -C "$LLAMA_DIR" apply --reverse --check "$patch" >/dev/null 2>&1; then
+            git -C "$LLAMA_DIR" apply --reverse "$patch" >/dev/null 2>&1 || return 1
+        fi
+    done
+}
+
+# Paths a patch edits, from its diff --git header. One per line.
+llama_patch_paths() {
+    local patch_dir patch
+    patch_dir="$(llama_patch_dir)"
+    [[ -d "$patch_dir" ]] || return 0
+    for patch in "$patch_dir"/*.patch; do
+        [[ -f "$patch" ]] || continue
+        grep -E '^diff --git a/' "$patch" | sed -E 's|^diff --git a/([^[:space:]]+).*|\1|'
+    done
+}
+
+# True when every tracked edit is a file our patches own.
+llama_dirt_is_only_patched_files() {
+    local dirty path owned
+    dirty="$(git -C "${LLAMA_DIR}" status --porcelain --untracked-files=no)"
+    [[ -z "$dirty" ]] && return 0
+    owned="$(llama_patch_paths)"
+    [[ -n "$owned" ]] || return 1
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        path="${line:3}"
+        grep -Fxq "$path" <<< "$owned" || return 1
+    done <<< "$dirty"
+    return 0
+}
+
+# Check one patch against a commit without touching the worktree or its index.
+llama_patch_applies_at() {
+    local rev="$1"
+    local patch="$2"
+    local index
+    index="$(mktemp)"
+    (
+        export GIT_INDEX_FILE="$index"
+        git -C "${LLAMA_DIR}" read-tree "$rev" >/dev/null 2>&1 &&
+            git -C "${LLAMA_DIR}" apply --cached --check "$patch" >/dev/null 2>&1
+    )
+    local rc=$?
+    rm -f "$index"
+    return "$rc"
+}
+
+llama_patches_apply_at() {
+    local rev="$1"
+    local patch_dir patch
+    patch_dir="$(llama_patch_dir)"
+    [[ -d "$patch_dir" ]] || return 0
+    for patch in "$patch_dir"/*.patch; do
+        [[ -f "$patch" ]] || continue
+        llama_patch_applies_at "$rev" "$patch" || return 1
+    done
+}
+
+# Fetch, and fast-forward when upstream is ahead.
+# Sets _LLAMA_SYNC_STATUS to pulled|current|offline|dirty|patch|pull-failed.
+# Does not wipe build/ and does not rebuild. Returns 1 when the pull was refused.
+llama_sync_upstream() {
+    _LLAMA_SYNC_STATUS=""
+    _LLAMA_SYNC_DETAIL=""
+    [[ -d "${LLAMA_DIR}/.git" ]] || { _LLAMA_SYNC_STATUS="missing"; return 1; }
+
+    if ! llama_fetch_status; then
+        _LLAMA_SYNC_STATUS="offline"
+        return 0
+    fi
+    if [[ "${_LLAMA_UPSTREAM_AHEAD}" -ne 1 ]]; then
+        _LLAMA_SYNC_STATUS="current"
+        return 0
+    fi
+
+    llama_reverse_known_patches || { _LLAMA_SYNC_STATUS="dirty"; return 1; }
+    if [[ -n "$(git -C "${LLAMA_DIR}" status --porcelain --untracked-files=no)" ]]; then
+        # The patch file is the copy that survives a pull. If the only dirt is
+        # a previous apply of that patch (the file moved upstream, so reverse
+        # no longer matches), drop it and reapply after the fast-forward.
+        if llama_patches_apply_at "${_LLAMA_REMOTE_HEAD}" && llama_dirt_is_only_patched_files; then
+            echo "Dropping llama.cpp edits that patches/llama.cpp/ will reapply after pull:" >&2
+            git -C "${LLAMA_DIR}" status --porcelain --untracked-files=no >&2
+            local -a _patch_paths=()
+            local _path
+            while IFS= read -r _path; do
+                [[ -n "$_path" ]] && _patch_paths+=("$_path")
+            done < <(llama_patch_paths)
+            git -C "${LLAMA_DIR}" checkout -- "${_patch_paths[@]}" || {
+                _LLAMA_SYNC_STATUS="dirty"
+                return 1
+            }
+        fi
+    fi
+    if [[ -n "$(git -C "${LLAMA_DIR}" status --porcelain --untracked-files=no)" ]]; then
+        _LLAMA_SYNC_STATUS="dirty"
+        _LLAMA_SYNC_DETAIL="$(git -C "${LLAMA_DIR}" status --porcelain --untracked-files=no)"
+        return 1
+    fi
+    if ! llama_patches_apply_at "${_LLAMA_REMOTE_HEAD}"; then
+        _LLAMA_SYNC_STATUS="patch"
+        return 1
+    fi
+    if ! llama_pull_upstream; then
+        _LLAMA_SYNC_STATUS="pull-failed"
+        return 1
+    fi
+    _LLAMA_SYNC_STATUS="pulled"
+    return 0
 }
 
 # Configure, compile, and stamp. Caller should wipe build/ first when refreshing.
@@ -430,7 +555,7 @@ llama_build_server() {
                 llama_export_cuda_paths
                 cmake ${generator} -DBUILD_SHARED_LIBS=OFF \
                     -DCMAKE_BUILD_TYPE=Release \
-                    -DLLAMA_CUDA=ON ..
+                    -DGGML_CUDA=ON ..
                 ;;
             rocm)
                 llama_export_rocm_paths
@@ -462,14 +587,51 @@ llama_build_server() {
 }
 
 # Pull (if upstream is ahead), wipe build/, rebuild, stamp.
+# Refuses to pull when the llama.cpp worktree has edits our patches do not own,
+# or when a patch would not apply to upstream. The existing binary stays.
 llama_do_update() {
     local build_type="$1"
     local nproc="${2:-$(llama_nproc)}"
 
-    if llama_fetch_status && [[ "$_LLAMA_UPSTREAM_AHEAD" -eq 1 ]]; then
-        llama_pull_upstream
+    if ! llama_sync_upstream; then
+        case "${_LLAMA_SYNC_STATUS}" in
+            dirty)
+                echo "llama.cpp has changes that are not in patches/llama.cpp/:" >&2
+                echo "${_LLAMA_SYNC_DETAIL}" >&2
+                echo "Move them into patches/llama.cpp/ or discard them, then run llm-serve update again." >&2
+                ;;
+            patch)
+                echo "A patch in patches/llama.cpp/ does not apply to upstream llama.cpp." >&2
+                echo "Not pulling, so the current llama-server binary stays." >&2
+                echo "Refresh that patch in llm-serve, then run llm-serve update again." >&2
+                ;;
+            *)
+                echo "llama.cpp update failed (${_LLAMA_SYNC_STATUS})." >&2
+                ;;
+        esac
+        return 1
     fi
 
+    case "${_LLAMA_SYNC_STATUS}" in
+        pulled)
+            echo "Pulled llama.cpp (${_LLAMA_LOCAL_HEAD:0:7} → ${_LLAMA_REMOTE_HEAD:0:7})."
+            ;;
+        offline)
+            echo "Could not reach llama.cpp upstream. Using the local checkout."
+            ;;
+        current)
+            if llama_binary_is_current "$build_type"; then
+                echo "llama-server is current (${build_type} @ $(llama_local_head | cut -c1-7))."
+                return 0
+            fi
+            ;;
+    esac
+
+    echo "Rebuilding llama-server (${build_type})..."
+    # Apply before wiping build/, so a patch failure keeps the current binary.
+    if ! llama_apply_local_patches; then
+        return 1
+    fi
     llama_wipe_build
     llama_build_server "$build_type" "$nproc"
 }
@@ -503,6 +665,13 @@ llama_check_outdated() {
 
 llama_warn_if_outdated() {
     [[ -x "${LLAMA_SERVER}" ]] || return 0
+    local root py
+    root="$(llama_serve_root)"
+    py="${root}/.venv/bin/python"
+    if [[ -x "$py" ]]; then
+        "$py" -m tui.data.llama_status --warn || true
+        return 0
+    fi
     llama_check_outdated
     if [[ "$_LLAMA_OUTDATED" -eq 1 ]]; then
         echo "[!] llama-server is out of date: ${_LLAMA_OUTDATED_REASON}." >&2

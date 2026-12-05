@@ -125,6 +125,7 @@ from tui.screens.preset_picker import PresetPickerScreen
 from tui.screens.quant_picker import QuantPickerScreen
 from tui.widgets.config import ConfigPanel
 from tui.widgets.download_bar import DownloadBar
+from tui.widgets.llama_banner import LlamaUpdateBanner
 from tui.widgets.log_panel import LogPanel
 from tui.widgets.nav import AliasNav, ModelNav
 from tui.widgets.status import StatusHeader, StatusPanel, format_preset_display
@@ -192,6 +193,7 @@ class LLMServeApp(App):
     def compose(self) -> ComposeResult:
         yield StatusHeader(id="status-header")
         with Vertical(id="app-body"):
+            yield LlamaUpdateBanner(id="llama-update-banner")
             yield DownloadBar(id="download-bar")
             with Horizontal(id="main"):
                 with Vertical(id="left"):
@@ -298,6 +300,27 @@ class LLMServeApp(App):
         self._update_footer()
         self.download_manager.subscribe(self._on_download_state)
         self._reload_registry(notify_gguf=True)
+        self._check_llama_currency()
+
+    @work(thread=True, exclusive=True)
+    def _check_llama_currency(self) -> None:
+        """Look up llama.cpp vs upstream and the architectures of local models."""
+        from tui.data.llama_status import inspect_llama
+
+        try:
+            report = inspect_llama(self.paths)
+        except Exception:
+            return
+        self.call_from_thread(self._show_llama_currency, report)
+
+    def _show_llama_currency(self, report) -> None:
+        lines = report.banner_lines()
+        try:
+            self.query_one(LlamaUpdateBanner).show_lines(lines)
+        except (QueryError, NoMatches):
+            return
+        if lines:
+            self.notify("\n".join(lines), title="llama.cpp", severity="warning", timeout=12)
 
     def _on_download_state(self, state) -> None:
         """Apply download progress on the UI thread."""
