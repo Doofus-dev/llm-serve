@@ -63,6 +63,12 @@ do_update() {
         fi
         build_type="$_LLAMA_BUILD_TYPE"
     fi
+    local py
+    py="$(tui_venv_dir "${SCRIPT_DIR}")/bin/python"
+    if [[ -x "$py" ]]; then
+        "$py" -m tui.data.llama_status || true
+        echo
+    fi
     if [[ "$yes" != "1" ]]; then
         echo "Rebuild llama.cpp ($build_type) from ${LLAMA_DIR}?"
         read -r -p "Continue? [y/N] " answer

@@ -424,17 +424,24 @@ echo ""
 
 if [[ -d "${LLAMA_DIR}/.git" ]]; then
     info "Checking llama.cpp for updates..."
-    if llama_fetch_status; then
-        if [[ "$_LLAMA_UPSTREAM_AHEAD" -eq 1 ]]; then
-            info "Pulling llama.cpp (${_LLAMA_LOCAL_HEAD:0:7} → ${_LLAMA_REMOTE_HEAD:0:7})..."
-            llama_pull_upstream
-            ok "llama.cpp updated"
-        else
-            ok "llama.cpp is current @ $(llama_local_head | cut -c1-7)"
-        fi
-    else
-        warn "Could not reach llama.cpp upstream (offline?). Using local clone."
+    if ! llama_sync_upstream; then
+        case "${_LLAMA_SYNC_STATUS}" in
+            dirty)
+                fail "llama.cpp has changes that are not in patches/llama.cpp/. Not pulling."
+                ;;
+            patch)
+                fail "A patch in patches/llama.cpp/ does not apply to upstream. Not pulling."
+                ;;
+            *)
+                fail "llama.cpp update failed (${_LLAMA_SYNC_STATUS})."
+                ;;
+        esac
     fi
+    case "${_LLAMA_SYNC_STATUS}" in
+        pulled) ok "llama.cpp updated (${_LLAMA_LOCAL_HEAD:0:7} → ${_LLAMA_REMOTE_HEAD:0:7})" ;;
+        current) ok "llama.cpp is current @ $(llama_local_head | cut -c1-7)" ;;
+        offline) warn "Could not reach llama.cpp upstream (offline?). Using local clone." ;;
+    esac
 fi
 
 if llama_binary_is_current "$BUILD_TYPE"; then

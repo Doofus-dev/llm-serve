@@ -849,7 +849,7 @@ def list_text(paths: AppPaths | None = None) -> str:
             "  llm-serve status               Show running model(s), ports, VRAM",
             "  llm-serve stop                 Stop the tracked server",
             "  llm-serve stop <model>         Stop that model; others keep running",
-            "  llm-serve update               Pull + rebuild llama.cpp",
+            "  llm-serve update               Pull + rebuild llama.cpp when it is behind",
             "",
             "Env overrides:",
             "  PORT=           HOST=           CONTEXT_SIZE=   GPU_LAYERS=",

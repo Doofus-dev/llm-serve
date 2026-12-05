@@ -182,6 +182,12 @@ class HelpScreen(ModalScreen[None]):
                     classes="help-tip",
                 )
                 yield Static(
+                    "• A yellow bar at the top means this llama.cpp is behind\n"
+                    "  upstream or cannot load a local model's architecture.\n"
+                    "  Quit (q), then run:  llm-serve update",
+                    classes="help-tip",
+                )
+                yield Static(
                     "• Press E on a model or preset to edit its parameters.\n"
                     "  Use F2 inside the editor for parameter help beside the field.",
                     classes="help-tip",
