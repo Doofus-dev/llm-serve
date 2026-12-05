@@ -6,9 +6,10 @@ import unittest
 
 from tui.app import LLMServeApp
 from tui.bindings import build_app_bindings, selection_supports_action
+from tui.screens.editors import PresetEditor
 from tui.widgets.log_panel import LogPanel
 from tui.widgets.nav import AliasNav, ModelNav
-from tests.support import Harness
+from tests.support import Harness, MODEL_SLUG
 
 
 def shown_actions(app: LLMServeApp) -> set[str]:
@@ -41,6 +42,9 @@ class FooterBindingTests(unittest.TestCase):
         self.assertFalse(selection_supports_action("pick_quant", None))
         self.assertFalse(selection_supports_action("launch", "model", log_section=True))
         self.assertFalse(selection_supports_action("new", "preset", log_section=True))
+        self.assertTrue(selection_supports_action("new", "model", models_section=True))
+        self.assertTrue(selection_supports_action("new", "preset", models_section=True))
+        self.assertFalse(selection_supports_action("new", "model", models_section=False))
         self.assertFalse(selection_supports_action("delete", "alias", log_section=True))
         self.assertTrue(selection_supports_action("toggle_remote", None, log_section=True))
 
@@ -99,7 +103,7 @@ class FooterVisibilityTests(unittest.IsolatedAsyncioTestCase):
                     "launch",
                     "edit",
                     "pick_quant",
-                    "pick_preset",
+                    "new",
                     "compare_presets",
                     "compare_selected",
                 }
@@ -108,7 +112,6 @@ class FooterVisibilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 {"stop", "delete", "open_hub", "open_benchmark", "quit"} <= on_model
             )
-            self.assertNotIn("new", on_model)
 
             aliases = app.query_one(AliasNav)
             aliases.focus()
@@ -116,13 +119,33 @@ class FooterVisibilityTests(unittest.IsolatedAsyncioTestCase):
             on_alias = shown_actions(app)
             self.assertIn("launch", on_alias)
             self.assertNotIn("pick_quant", on_alias)
-            self.assertNotIn("pick_preset", on_alias)
             self.assertNotIn("compare_presets", on_alias)
             self.assertNotIn("compare_selected", on_alias)
             self.assertIn("edit", on_alias)
             self.assertTrue(
                 {"stop", "new", "delete", "open_hub", "open_benchmark", "quit"} <= on_alias
             )
+
+    async def test_n_opens_new_preset_editor_on_model_card(self) -> None:
+        app = self.harness.app()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.3)
+            nav = app.query_one(ModelNav)
+            nav.focus()
+            for index in range(nav.option_count):
+                option = nav.get_option_at_index(index)
+                if nav._option_data.get(option.id or "") == ("model", MODEL_SLUG):
+                    nav.highlighted = index
+                    break
+            else:
+                self.fail(f"model card not found: {MODEL_SLUG}")
+            await pilot.press("n")
+            await pilot.pause(0.2)
+            self.assertTrue(app._editor_mode)
+            editor = app._editor_widget
+            self.assertIsInstance(editor, PresetEditor)
+            self.assertTrue(editor.is_new)
+            self.assertEqual(editor.slot, 2)
 
     async def test_log_panel_hides_selection_actions(self) -> None:
         app = self.harness.app()

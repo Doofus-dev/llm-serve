@@ -195,9 +195,9 @@ class LLMServeApp(App):
             yield DownloadBar(id="download-bar")
             with Horizontal(id="main"):
                 with Vertical(id="left"):
-                    yield Label("MODELS", classes="nav-heading")
+                    yield Label("MODELS  n new preset", classes="nav-heading")
                     yield ModelNav(self.registry, self.preset_store, self.paths.models_dir)
-                    yield Label("ALIASES  Tab · 1-5 preset · n pick", classes="nav-heading")
+                    yield Label("ALIASES  Tab · 1-5 preset · n new", classes="nav-heading")
                     yield AliasNav(self.registry)
                 with Vertical(id="right"):
                     yield StatusPanel(id="status")
@@ -1549,6 +1549,13 @@ class LLMServeApp(App):
     def action_new(self) -> None:
         if self._editor_mode:
             self.notify("Close the editor first", severity="warning")
+            return
+        if self._models_section_focused():
+            model_name = self._selected_model()
+            if not model_name:
+                self.notify("Select a model first", severity="warning")
+                return
+            self._new_preset_for_model(model_name)
             return
         data = self._selected_data()
         if not data or data[0] != "alias":

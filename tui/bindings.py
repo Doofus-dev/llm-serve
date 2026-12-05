@@ -31,7 +31,7 @@ def build_app_bindings(
         # Selected model / preset / alias
         Binding("e", "edit", "Edit"),
         Binding("p", "pick_quant", "Quant"),
-        Binding("n", "pick_preset" if in_models_section else "new", "Preset" if in_models_section else "New"),
+        Binding("n", "new", "New"),
         Binding("c", "compare_presets", "Compare"),
         Binding("x", "compare_selected", "Compare Presets"),
         Binding("d", "delete", "Delete"),
@@ -55,7 +55,6 @@ SELECTION_ACTIONS = frozenset(
         "edit",
         "pick_quant",
         "new",
-        "pick_preset",
         "delete",
         "compare_presets",
         "compare_selected",
@@ -79,9 +78,9 @@ def selection_supports_action(
         return models_section and kind in {"model", "preset"}
     if action in {"compare_presets", "compare_selected"}:
         return models_section and kind in {"model", "preset"}
-    if action == "pick_preset":
-        return models_section and kind in {"model", "preset"}
     if action == "new":
+        if models_section:
+            return kind in {"model", "preset"}
         return kind == "alias"
     if action == "launch":
         return kind in {"model", "preset", "alias"}
@@ -102,7 +101,7 @@ Run (models or aliases pane)
 Models pane (model or preset selected)
   E         edit profile / preset
   P         pick quant
-  N         pick preset (overlay)
+  N         new preset
   C         compare two presets
   X         compare selected vs default/running
   D         delete

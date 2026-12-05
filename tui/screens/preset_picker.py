@@ -16,8 +16,8 @@ from tui.widgets.health import fmt_ctx
 class PresetPickerScreen(ModalScreen[int | None]):
     """List a quant's presets; returns the chosen slot, or None on cancel.
 
-    Replaces the removed per-model preset sub-rows in the sidebar: ``n``
-    opens this overlay, 1-5 still activate directly, and Esc cancels.
+    Quick preset switcher when a model has several slots. Pick from the list,
+    use 1-5 in the sidebar for direct activation, or Esc to cancel.
     """
 
     BINDINGS = [
