@@ -373,7 +373,9 @@ class LLMServeApp(App):
 
         def _after_download() -> None:
             from tui.data.gguf import read_gguf_architecture
+            from tui.data.hf import sha256_file
             from tui.data.models_json import find_model_by_repo, load_registry, save_registry
+            from tui.data.sidecar_manifest import ensure_dedup_file, record_sidecar
 
             if is_mmproj_gguf(filename):
                 reg = load_registry(self.paths.models_json, models_dir=self.paths.models_dir)
@@ -390,6 +392,14 @@ class LLMServeApp(App):
                         mmproj_filename=Path(filename).name,
                     )
                     save_registry(self.paths.models_json, reg)
+                # Content-hash dedup: copy to _mmproj/<sha256>.gguf and record.
+                downloaded = plan.local_dir / filename
+                if downloaded.is_file():
+                    sha = sha256_file(downloaded)
+                    if sha:
+                        ensure_dedup_file(self.paths.models_dir, "mmproj", sha, downloaded)
+                        if slug:
+                            record_sidecar(self.paths.models_dir, slug, "mmproj", sha)
                 self._reload_registry()
                 self.notify(f"Downloaded vision projector {Path(filename).name}")
                 if on_complete:
@@ -411,6 +421,14 @@ class LLMServeApp(App):
                         mtp_filename=filename,
                     )
                     save_registry(self.paths.models_json, reg)
+                # Content-hash dedup: copy to _mtp/<sha256>.gguf and record.
+                downloaded = plan.local_dir / filename
+                if downloaded.is_file():
+                    sha = sha256_file(downloaded)
+                    if sha:
+                        ensure_dedup_file(self.paths.models_dir, "mtp", sha, downloaded)
+                        if slug:
+                            record_sidecar(self.paths.models_dir, slug, "mtp", sha)
                 self._reload_registry()
                 self.notify(f"Downloaded MTP draft {Path(filename).name}")
                 if on_complete:
@@ -455,6 +473,19 @@ class LLMServeApp(App):
                             mtp_filename=mtp_name,
                         )
                     save_registry(self.paths.models_json, reg)
+                # Content-hash dedup for any sidecars downloaded alongside the main quant.
+                for kind, sidecar_name in (("mmproj", mmproj_name), ("mtp", mtp_name)):
+                    if not sidecar_name:
+                        continue
+                    sidecar_path = plan.local_dir / sidecar_name
+                    if not sidecar_path.is_file():
+                        continue
+                    sha = sha256_file(sidecar_path)
+                    if not sha:
+                        continue
+                    ensure_dedup_file(self.paths.models_dir, kind, sha, sidecar_path)
+                    if slug:
+                        record_sidecar(self.paths.models_dir, slug, kind, sha)
             self._reload_registry()
             extra = ""
             info = read_gguf_architecture(gguf_path)
@@ -516,6 +547,7 @@ class LLMServeApp(App):
                 models_dir=self.paths.models_dir,
                 author=str(source.get("author") or ""),
                 params=cfg.params,
+                slug=model_name,
             )
             if not listing:
                 listing = [HubFile(path=filename, size=expected_bytes)]
@@ -902,7 +934,7 @@ class LLMServeApp(App):
                     vram_used_mb=gpu.vram_used_mb,
                     vision_enabled=bool(
                         is_vision_enabled(params)
-                        and local_mmproj_path(params, self.paths.models_dir)
+                        and local_mmproj_path(params, self.paths.models_dir, slug=model_key)
                     ),
                     gen_tps=gen_tps,
                     prompt_tps=prompt_tps,

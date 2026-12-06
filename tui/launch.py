@@ -26,6 +26,7 @@ from tui.data.capabilities import (
     local_mtp_path,
     mtp_filename_for,
 )
+from tui.data.gguf import read_gguf_architecture
 from tui.data.quant import family_key, is_draft_gguf, quant_from_filename
 from tui.data.gpu import format_pid_vram, query_pid_vram_mb
 from tui.data.models_json import Registry, load_registry, quant_rel_paths, resolve_model_key
@@ -580,16 +581,40 @@ def prepare_launch(
 
     mmproj_path = None
     if is_vision_enabled(cfg.params):
-        mmproj_path = local_mmproj_path(cfg.params, paths.models_dir)
+        mmproj_path = local_mmproj_path(cfg.params, paths.models_dir, slug=model_key)
         if mmproj_path is not None:
+            # Quant-agnostic projector gate: the projector's projection_dim must
+            # match the model's embedding_length. Mismatch = hard refusal.
+            model_info = read_gguf_architecture(model_path)
+            mmproj_info = read_gguf_architecture(mmproj_path)
+            if model_info.embedding_length and mmproj_info.projection_dim:
+                if mmproj_info.projection_dim != model_info.embedding_length:
+                    raise LaunchError(
+                        f"Vision projector {mmproj_path.name} has projection_dim "
+                        f"{mmproj_info.projection_dim} but model {model_path.name} has "
+                        f"embedding_length {model_info.embedding_length} - incompatible. "
+                        "Re-download the matching projector."
+                    )
             params["mmproj_path"] = str(mmproj_path)
 
     draft_path = None
     if is_mtp_enabled(params) or is_mtp_enabled(cfg.params):
         params["mtp"] = 1
-        draft_path = local_mtp_path(cfg.params, paths.models_dir) or resolve_mtp_draft(model_path)
+        draft_path = local_mtp_path(cfg.params, paths.models_dir, slug=model_key) or resolve_mtp_draft(model_path)
         needed = mtp_filename_for(cfg.params)
         if draft_path is not None:
+            # Quant-agnostic MTP gate: the draft's embedding_length must match
+            # the model's embedding_length. Mismatch = hard refusal.
+            model_info = read_gguf_architecture(model_path)
+            draft_info = read_gguf_architecture(draft_path)
+            if model_info.embedding_length and draft_info.embedding_length:
+                if draft_info.embedding_length != model_info.embedding_length:
+                    raise LaunchError(
+                        f"MTP draft {draft_path.name} has embedding_length "
+                        f"{draft_info.embedding_length} but model {model_path.name} has "
+                        f"embedding_length {model_info.embedding_length} - incompatible. "
+                        "Re-download the matching MTP draft."
+                    )
             params["draft_path"] = str(draft_path)
         elif needed:
             raise LaunchError(

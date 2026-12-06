@@ -22,6 +22,8 @@ class GgufArchitecture:
     architecture: str | None = None
     block_count: int | None = None
     context_length: int | None = None
+    embedding_length: int | None = None
+    projection_dim: int | None = None
 
 
 def read_gguf_architecture(path: Path | None) -> GgufArchitecture:
@@ -81,21 +83,30 @@ def _parse_header(handle: BinaryIO) -> GgufArchitecture:
             continue
         metadata[key] = value
         arch = metadata.get("general.architecture")
-        if isinstance(arch, str) and isinstance(metadata.get(f"{arch}.block_count"), int):
-            if isinstance(metadata.get(f"{arch}.context_length"), int):
-                break
-            if not key.startswith(f"{arch}."):
-                break
+        if isinstance(arch, str):
+            if arch == "clip":
+                if metadata.get("clip.vision.projection_dim") is not None:
+                    break
+            else:
+                need_block = metadata.get(f"{arch}.block_count") is None
+                need_ctx = metadata.get(f"{arch}.context_length") is None
+                need_emb = metadata.get(f"{arch}.embedding_length") is None
+                if not need_block and not need_ctx and not need_emb:
+                    break
 
     architecture = metadata.get("general.architecture")
     if not isinstance(architecture, str):
         architecture = None
     block_count = _as_int(metadata.get(f"{architecture}.block_count") if architecture else None)
     context_length = _as_int(metadata.get(f"{architecture}.context_length") if architecture else None)
+    embedding_length = _as_int(metadata.get(f"{architecture}.embedding_length") if architecture else None)
+    projection_dim = _as_int(metadata.get("clip.vision.projection_dim"))
     return GgufArchitecture(
         architecture=architecture,
         block_count=block_count,
         context_length=context_length,
+        embedding_length=embedding_length,
+        projection_dim=projection_dim,
     )
 
 

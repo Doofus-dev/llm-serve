@@ -95,6 +95,7 @@ class HubRepo:
 class HubFile:
     path: str
     size: int
+    sha256: str = ""
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> HubFile | None:
@@ -102,7 +103,8 @@ class HubFile:
         if not path.lower().endswith(".gguf"):
             return None
         size = int(data.get("size") or data.get("lfs", {}).get("size") or 0)
-        return cls(path=path, size=size)
+        sha256 = str(data.get("lfs", {}).get("oid") or data.get("sha256") or "")
+        return cls(path=path, size=size, sha256=sha256)
 
 
 @dataclass(frozen=True)
@@ -130,30 +132,65 @@ def local_file_bytes(path: Path) -> int:
         return 0
 
 
-def hub_blob_on_disk(path: Path, expected_size: int = 0) -> bool:
-    """True when ``path`` exists and matches the Hub listing size.
+def sha256_file(path: Path) -> str:
+    """Return the hex sha256 of a file, or empty string on failure."""
+    import hashlib
+
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def hub_blob_on_disk(
+    path: Path,
+    expected_size: int = 0,
+    expected_sha256: str = "",
+) -> bool:
+    """True when ``path`` exists and matches the Hub listing.
 
     Same-named GGUFs from different repos of one author share a directory
-    (``models/<author>/mmproj-BF16.gguf``). Filename presence is not identity,
-    and an unknown listing size cannot confirm the blob.
+    (``models/<author>/mmproj-BF16.gguf``). Filename presence is not identity.
+    When ``expected_sha256`` is provided, the file must match that hash —
+    a size match alone is not enough. When it is not provided, fall back to
+    the size check (existing callers pass only size).
     """
     size = local_file_bytes(path)
-    if size <= 0 or expected_size <= 0:
+    if size <= 0:
+        return False
+    if expected_sha256:
+        return sha256_file(path) == expected_sha256
+    if expected_size <= 0:
         return False
     return size == expected_size
 
 
-def discard_mismatched_local_file(local_dir: Path, filename: str, expected_size: int) -> bool:
-    """Remove a same-named local file that is not the Hub blob (size mismatch).
+def discard_mismatched_local_file(
+    local_dir: Path,
+    filename: str,
+    expected_size: int,
+    expected_sha256: str = "",
+) -> bool:
+    """Remove a same-named local file that is not the Hub blob.
 
     Also drops the huggingface_hub metadata/lock for that name so the CLI
     does not treat the old blob as already complete.
     """
-    if expected_size <= 0:
-        return False
     path = local_dir / filename
     size = local_file_bytes(path)
-    if size <= 0 or size == expected_size:
+    if size <= 0:
+        return False
+    if expected_sha256:
+        if sha256_file(path) == expected_sha256:
+            return False
+    elif expected_size > 0 and size == expected_size:
         return False
     try:
         path.unlink()
@@ -227,8 +264,14 @@ def prepare_hub_download(
         revision=revision,
     )
     sizes = {item.path: item.size for item in files if item.size > 0}
+    hashes = {item.path: item.sha256 for item in files if item.sha256}
     for name in plan.filenames:
-        discard_mismatched_local_file(plan.local_dir, name, sizes.get(name, 0))
+        discard_mismatched_local_file(
+            plan.local_dir,
+            name,
+            sizes.get(name, 0),
+            hashes.get(name, ""),
+        )
     expected = sum(sizes[name] for name in plan.filenames if name in sizes)
     return plan, expected
 
@@ -489,7 +532,8 @@ def list_repo_ggufs(repo_id: str, *, revision: str = "main") -> tuple[list[HubFi
             if not name.lower().endswith(".gguf"):
                 continue
             size = int(item.get("size") or item.get("lfs", {}).get("size") or 0)
-            files.append(HubFile(path=name, size=size))
+            sha256 = str(item.get("lfs", {}).get("oid") or "")
+            files.append(HubFile(path=name, size=size, sha256=sha256))
 
     _walk("")
 

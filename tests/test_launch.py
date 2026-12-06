@@ -714,3 +714,117 @@ class QuantFilenameTests(unittest.TestCase):
         self.assertTrue(is_draft_gguf("mtp-Qwen3.8-Flash-Next-Q8_0.gguf"))
         self.assertFalse(is_sidecar_gguf("mtp-Qwen3.8-Flash-Next-Q8_0.gguf"))
         self.assertTrue(is_sidecar_gguf("mmproj-BF16.gguf"))
+
+
+class DimensionGateTests(unittest.TestCase):
+    """Quant-agnostic projector / draft dimension gates in prepare_launch."""
+
+    def setUp(self) -> None:
+        self.harness = Harness()
+
+    def tearDown(self) -> None:
+        self.harness.cleanup()
+
+    def _write_gguf(self, path: Path, kvs: list[bytes]) -> None:
+        from tests.test_gguf import write_gguf
+
+        write_gguf(path, kvs)
+
+    def _model_gguf(self, embedding: int = 4096) -> Path:
+        from tests.test_gguf import _pack_kv_string, _pack_kv_u32
+
+        path = self.harness.paths.models_dir / "demo" / "Demo-Q4_K_M.gguf"
+        self._write_gguf(
+            path,
+            [
+                _pack_kv_string("general.architecture", "qwen3"),
+                _pack_kv_u32("qwen3.embedding_length", embedding),
+                _pack_kv_u32("qwen3.block_count", 32),
+                _pack_kv_u32("qwen3.context_length", 32768),
+            ],
+        )
+        return path
+
+    def _mmproj_gguf(self, projection: int = 4096) -> Path:
+        from tests.test_gguf import _pack_kv_string, _pack_kv_u32
+
+        path = self.harness.paths.models_dir / "demo" / "mmproj-Demo-f16.gguf"
+        self._write_gguf(
+            path,
+            [
+                _pack_kv_string("general.architecture", "clip"),
+                _pack_kv_u32("clip.vision.projection_dim", projection),
+            ],
+        )
+        return path
+
+    def _draft_gguf(self, embedding: int = 4096) -> Path:
+        from tests.test_gguf import _pack_kv_string, _pack_kv_u32
+
+        path = self.harness.paths.models_dir / "demo" / "mtp-Demo-Q8_0.gguf"
+        self._write_gguf(
+            path,
+            [
+                _pack_kv_string("general.architecture", "qwen3"),
+                _pack_kv_u32("qwen3.embedding_length", embedding),
+                _pack_kv_u32("qwen3.block_count", 32),
+                _pack_kv_u32("qwen3.context_length", 32768),
+            ],
+        )
+        return path
+
+    def _enable_vision(self, mmproj_path: Path) -> None:
+        from tui.data.models_json import save_registry
+
+        app = self.harness.app()
+        cfg = app.registry.models[MODEL_SLUG]
+        cfg.params["vision_enabled"] = True
+        cfg.params["mmproj"] = f"demo/{mmproj_path.name}"
+        save_registry(self.harness.paths.models_json, app.registry)
+
+    def _enable_mtp(self, draft_path: Path) -> None:
+        presets = json.loads(self.harness.paths.presets_json.read_text())
+        presets[MODEL_SLUG][QUANT]["1"]["params"]["mtp"] = 1
+        self.harness.paths.presets_json.write_text(json.dumps(presets, indent=2) + "\n")
+
+    def test_matching_projector_passes(self) -> None:
+        self._model_gguf(embedding=4096)
+        self._mmproj_gguf(projection=4096)
+        self._enable_vision(self.harness.paths.models_dir / "demo" / "mmproj-Demo-f16.gguf")
+        plan = prepare_launch(MODEL_SLUG, paths=self.harness.paths)
+        self.assertIn("--mmproj", plan.args)
+
+    def test_mismatched_projector_raises(self) -> None:
+        self._model_gguf(embedding=4096)
+        self._mmproj_gguf(projection=2048)
+        self._enable_vision(self.harness.paths.models_dir / "demo" / "mmproj-Demo-f16.gguf")
+        with self.assertRaises(LaunchError) as ctx:
+            prepare_launch(MODEL_SLUG, paths=self.harness.paths)
+        self.assertIn("projection_dim", str(ctx.exception))
+        self.assertIn("2048", str(ctx.exception))
+
+    def test_matching_draft_passes(self) -> None:
+        self._model_gguf(embedding=4096)
+        self._draft_gguf(embedding=4096)
+        self._enable_mtp(self.harness.paths.models_dir / "demo" / "mtp-Demo-Q8_0.gguf")
+        plan = prepare_launch(MODEL_SLUG, paths=self.harness.paths)
+        self.assertIn("-md", plan.args)
+
+    def test_mismatched_draft_raises(self) -> None:
+        self._model_gguf(embedding=4096)
+        self._draft_gguf(embedding=2048)
+        self._enable_mtp(self.harness.paths.models_dir / "demo" / "mtp-Demo-Q8_0.gguf")
+        with self.assertRaises(LaunchError) as ctx:
+            prepare_launch(MODEL_SLUG, paths=self.harness.paths)
+        self.assertIn("embedding_length", str(ctx.exception))
+        self.assertIn("2048", str(ctx.exception))
+
+    def test_unreadable_projector_is_not_blocked(self) -> None:
+        # If the projector header is unreadable, the gate cannot verify the
+        # dims and must not block the launch.
+        self._model_gguf(embedding=4096)
+        mmproj = self.harness.paths.models_dir / "demo" / "mmproj-Demo-f16.gguf"
+        mmproj.write_bytes(b"not a gguf")
+        self._enable_vision(mmproj)
+        plan = prepare_launch(MODEL_SLUG, paths=self.harness.paths)
+        self.assertIn("--mmproj", plan.args)

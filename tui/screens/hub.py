@@ -940,6 +940,7 @@ class HubScreen(Screen):
             models_dir=self.models_dir,
             author=self.selected_repo.author,
             params=self._registered_params(),
+            slug=self._registered_cfg().name if self._registered_cfg() else None,
         )
         plan, expected = prepare_hub_download(
             self.selected_repo.id,

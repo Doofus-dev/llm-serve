@@ -528,7 +528,7 @@ class ModelNav(ListView):
                 option_data[option_id] = ("model", name)
                 option_order.append(Option(card, id=option_id))
                 vision_state, show_tools, mtp_state = nav_capability_icons(
-                    model.params, self.models_dir
+                    model.params, self.models_dir, slug=name
                 )
                 items.append(
                     self._model_item(

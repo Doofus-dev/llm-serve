@@ -131,3 +131,106 @@ class GgufArchitectureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GgufEmbeddingTests(unittest.TestCase):
+    def test_reads_embedding_length_for_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "qwen3"),
+                    _pack_kv_u32("qwen3.embedding_length", 4096),
+                    _pack_kv_u32("qwen3.block_count", 64),
+                    _pack_kv_u32("qwen3.context_length", 262144),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertEqual(info.embedding_length, 4096)
+            self.assertEqual(info.block_count, 64)
+            self.assertEqual(info.context_length, 262144)
+
+    def test_reads_projection_dim_for_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mmproj.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "clip"),
+                    _pack_kv_u32("clip.vision.projection_dim", 4096),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertEqual(info.architecture, "clip")
+            self.assertEqual(info.projection_dim, 4096)
+            self.assertIsNone(info.embedding_length)
+            self.assertIsNone(info.block_count)
+
+    def test_non_clip_architecture_breaks_early_before_projection_dim(self) -> None:
+        # The early-break optimization stops scanning once the required dims
+        # are present, so a clip.vision.projection_dim key placed after them is
+        # never read. That is correct: projection_dim is only meaningful for
+        # clip projectors, and the model path never needs it.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "qwen3"),
+                    _pack_kv_u32("qwen3.embedding_length", 4096),
+                    _pack_kv_u32("qwen3.block_count", 64),
+                    _pack_kv_u32("qwen3.context_length", 262144),
+                    _pack_kv_u32("clip.vision.projection_dim", 1024),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertEqual(info.embedding_length, 4096)
+            self.assertIsNone(info.projection_dim)
+
+    def test_clip_architecture_reads_projection_dim_before_break(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mmproj.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "clip"),
+                    _pack_kv_u32("clip.vision.projection_dim", 4096),
+                    _pack_kv_string("clip.vision.image_size", "224"),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertEqual(info.projection_dim, 4096)
+
+    def test_early_break_skips_tokenizer_arrays_after_dims_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "qwen3"),
+                    _pack_kv_u32("qwen3.embedding_length", 4096),
+                    _pack_kv_u32("qwen3.block_count", 64),
+                    _pack_kv_u32("qwen3.context_length", 262144),
+                    _pack_kv_string_array("tokenizer.ggml.tokens", ["a", "b", "c"]),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertEqual(info.embedding_length, 4096)
+            self.assertEqual(info.block_count, 64)
+            self.assertEqual(info.context_length, 262144)
+
+    def test_missing_dims_are_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            write_gguf(
+                path,
+                [
+                    _pack_kv_string("general.architecture", "qwen3"),
+                    _pack_kv_u32("qwen3.block_count", 64),
+                ],
+            )
+            info = read_gguf_architecture(path)
+            self.assertIsNone(info.embedding_length)
+            self.assertIsNone(info.projection_dim)
+            self.assertIsNone(info.context_length)

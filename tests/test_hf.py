@@ -168,6 +168,19 @@ class HFPathTests(unittest.TestCase):
             self.assertFalse(hub_blob_on_disk(path, 100))
             self.assertFalse(hub_blob_on_disk(Path(tmp) / "missing.gguf", 50))
 
+    def test_hub_blob_on_disk_requires_matching_sha256_when_provided(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mmproj-BF16.gguf"
+            path.write_bytes(b"x" * 50)
+            good_sha = hashlib.sha256(b"x" * 50).hexdigest()
+            self.assertTrue(hub_blob_on_disk(path, 50, good_sha))
+            self.assertFalse(hub_blob_on_disk(path, 50, "0" * 64))
+            # Hash match is sufficient even when the size differs.
+            self.assertTrue(hub_blob_on_disk(path, 100, good_sha))
+            self.assertFalse(hub_blob_on_disk(Path(tmp) / "missing.gguf", 50, good_sha))
+
     def test_discard_mismatched_local_file_removes_stale_blob_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             local_dir = Path(tmp)
@@ -184,6 +197,22 @@ class HFPathTests(unittest.TestCase):
             self.assertFalse((local_dir / name).is_file())
             self.assertFalse((cache / f"{name}.metadata").is_file())
             self.assertFalse((cache / f"{name}.lock").is_file())
+
+    def test_discard_mismatched_local_file_removes_stale_blob_on_hash_mismatch(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp)
+            name = "mmproj-BF16.gguf"
+            (local_dir / name).write_bytes(b"x" * 50)
+            good_sha = hashlib.sha256(b"x" * 50).hexdigest()
+            # Same size, different content -> must be discarded when hash is given.
+            self.assertTrue(discard_mismatched_local_file(local_dir, name, 50, "0" * 64))
+            self.assertFalse((local_dir / name).is_file())
+            # Hash match -> not discarded even if size differs.
+            (local_dir / name).write_bytes(b"x" * 50)
+            self.assertFalse(discard_mismatched_local_file(local_dir, name, 100, good_sha))
+            self.assertTrue((local_dir / name).is_file())
 
     def test_prepare_hub_download_discards_mismatched_leftover(self) -> None:
         """Quant-picker and Hub must share this so hf cannot skip a leftover blob."""

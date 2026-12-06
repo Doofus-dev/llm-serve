@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from tui.data.hf import HubFile, hub_blob_on_disk
+from tui.data.sidecar_manifest import sidecar_path_for
 from tui.data.models_json import coerce_rel_paths, quant_entry_rel_paths
 from tui.data.quant import (
     ROLE_IMATRIX,
@@ -439,6 +440,8 @@ def identity_capability_inputs(
 def nav_capability_icons(
     params: Mapping[str, Any] | None,
     models_dir: Path,
+    *,
+    slug: str | None = None,
 ) -> tuple[str | None, bool, str | None]:
     """Main-list icon state: (vision_state, show_tools, mtp_state).
 
@@ -450,7 +453,7 @@ def nav_capability_icons(
     caps = resolve_capabilities(params=params, files=files, repo_id=repo_id)
     vision_state = None
     if caps.vision or caps.audio:
-        _, ready = vision_projector_ready(params, models_dir, files)
+        _, ready = vision_projector_ready(params, models_dir, files, slug=slug)
         if not ready:
             vision_state = "missing"
         elif is_vision_enabled(params):
@@ -459,7 +462,7 @@ def nav_capability_icons(
             vision_state = "off"
     mtp_state = None
     if caps.mtp:
-        _, ready = mtp_draft_ready(params, models_dir, files)
+        _, ready = mtp_draft_ready(params, models_dir, files, slug=slug)
         if not ready:
             mtp_state = "missing"
         elif is_mtp_enabled(params):
@@ -531,8 +534,13 @@ def local_mmproj_path(
     models_dir: Path,
     *,
     extra_files: Sequence[str] = (),
+    slug: str | None = None,
 ) -> Path | None:
     """Resolve an on-disk mmproj for launch, including mis-filed catalog entries."""
+    if slug:
+        dedup = sidecar_path_for(models_dir, slug, "mmproj")
+        if dedup is not None:
+            return dedup
     recorded = str(params.get("mmproj") or "").strip()
     if recorded:
         path = models_dir / recorded
@@ -644,10 +652,12 @@ def vision_projector_ready(
     params: Mapping[str, Any] | None,
     models_dir: Path,
     files: Sequence[object] = (),
+    *,
+    slug: str | None = None,
 ) -> tuple[str | None, bool]:
     """Return (mmproj filename, True if that file is on disk)."""
     name = mmproj_filename_for(params, files)
-    path = local_mmproj_path(params or {}, models_dir, extra_files=[name] if name else ())
+    path = local_mmproj_path(params or {}, models_dir, extra_files=[name] if name else (), slug=slug)
     if path is not None:
         return path.name, True
     return name, False
@@ -718,8 +728,13 @@ def local_mtp_path(
     models_dir: Path,
     *,
     extra_files: Sequence[str] = (),
+    slug: str | None = None,
 ) -> Path | None:
     """Resolve an on-disk MTP draft GGUF."""
+    if slug:
+        dedup = sidecar_path_for(models_dir, slug, "mtp")
+        if dedup is not None:
+            return dedup
     recorded = str(params.get("mtp_file") or "").strip()
     if recorded:
         path = models_dir / recorded
@@ -801,9 +816,11 @@ def mtp_draft_ready(
     params: Mapping[str, Any] | None,
     models_dir: Path,
     files: Sequence[object] = (),
+    *,
+    slug: str | None = None,
 ) -> tuple[str | None, bool]:
     name = mtp_filename_for(params, files)
-    path = local_mtp_path(params or {}, models_dir, extra_files=[name] if name else ())
+    path = local_mtp_path(params or {}, models_dir, extra_files=[name] if name else (), slug=slug)
     if path is not None:
         return (str(path.relative_to(models_dir)) if models_dir in path.parents or path.parent == models_dir else path.name), True
     return name, False
@@ -847,6 +864,7 @@ def extra_download_files(
     models_dir: Path,
     author: str = "",
     params: Mapping[str, Any] | None = None,
+    slug: str | None = None,
 ) -> list[str]:
     """Companions to fetch with a main quant (projector and/or MTP draft).
 
@@ -857,9 +875,13 @@ def extra_download_files(
     if is_runtime_addon(quant_filename) or is_sidecar_gguf(quant_filename):
         return []
     expected: dict[str, int] = {}
+    hashes: dict[str, str] = {}
     for item in files:
-        if isinstance(item, HubFile) and item.size > 0:
-            expected[item.path] = item.size
+        if isinstance(item, HubFile):
+            if item.size > 0:
+                expected[item.path] = item.size
+            if item.sha256:
+                hashes[item.path] = item.sha256
     extras: list[str] = []
     for kind in RUNTIME_ADDONS:
         name = pick_addon_filename(kind.id, files, quant_filename=quant_filename)
@@ -869,8 +891,12 @@ def extra_download_files(
             continue
         if author and name.startswith(f"{author}/"):
             name = name[len(author) + 1 :]
+        if slug:
+            kind = "mmproj" if is_mmproj_gguf(name) else ("mtp" if is_draft_gguf(name) else "")
+            if kind and sidecar_path_for(models_dir, slug, kind) is not None:
+                continue
         local = models_dir / author / name if author else models_dir / name
-        if hub_blob_on_disk(local, expected.get(name, 0)):
+        if hub_blob_on_disk(local, expected.get(name, 0), hashes.get(name, "")):
             continue
         if name not in extras:
             extras.append(name)
