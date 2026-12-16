@@ -124,7 +124,12 @@ def fmt_ctx_compact(value: object) -> str:
 
 
 def clamp_preset_params(params: dict[str, Any], max_ctx: int | None) -> dict[str, Any]:
-    """Return a copy with ctx capped to the model max when present."""
+    """Return a copy with ctx capped to the model max when present.
+
+    ``context_length`` is a per-sequence (per-slot) limit. With ``parallel`` > 1,
+    llama-server reserves ``ctx`` total and splits it across slots, so the
+    allowed total is ``max_ctx * parallel``.
+    """
     clamped = dict(params)
     if max_ctx is None:
         return clamped
@@ -132,7 +137,12 @@ def clamp_preset_params(params: dict[str, Any], max_ctx: int | None) -> dict[str
     if ctx is None or ctx == "":
         return clamped
     try:
-        clamped["ctx"] = cap_context_value(int(ctx), max_ctx)
+        parallel = int(clamped.get("parallel") or 1)
+    except (TypeError, ValueError):
+        parallel = 1
+    parallel = max(parallel, 1)
+    try:
+        clamped["ctx"] = cap_context_value(int(ctx), max_ctx * parallel)
     except (TypeError, ValueError):
         pass
     return clamped

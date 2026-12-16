@@ -818,7 +818,11 @@ def clamp_preset_contexts(
     *,
     models_dir: Path | None = None,
 ) -> list[tuple[str, str, int, int, int]]:
-    """Cap preset ctx values that exceed each model's native context_length."""
+    """Cap preset ctx values that exceed each model's native context_length.
+
+    Native ``context_length`` is per slot. Total ``ctx`` may be up to
+    ``context_length * parallel`` because llama-server splits it across slots.
+    """
     reg = load_registry(registry_path, models_dir=models_dir)
     if not presets_path.exists():
         return []
@@ -838,7 +842,12 @@ def clamp_preset_contexts(
                     current = int(preset.params.get("ctx", 0))
                 except (TypeError, ValueError):
                     continue
-                capped = min(current, max_ctx)
+                try:
+                    parallel = int(preset.params.get("parallel") or 1)
+                except (TypeError, ValueError):
+                    parallel = 1
+                parallel = max(parallel, 1)
+                capped = min(current, max_ctx * parallel)
                 if capped != current:
                     preset.params["ctx"] = capped
                     changed.append((model_name, quant_id, slot, current, capped))

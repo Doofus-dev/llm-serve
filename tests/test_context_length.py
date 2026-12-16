@@ -70,6 +70,15 @@ class ContextLengthTests(unittest.TestCase):
         capped = clamp_preset_params({"ctx": 65_000, "gpu_layers": 99}, 40_960)
         self.assertEqual(capped["ctx"], 40_960)
         self.assertEqual(capped["gpu_layers"], 99)
+        # parallel>1: total ctx may be up to max_ctx * parallel (per-slot cap).
+        dual = clamp_preset_params(
+            {"ctx": 480_000, "parallel": 2, "gpu_layers": 99}, 262_144
+        )
+        self.assertEqual(dual["ctx"], 480_000)
+        over = clamp_preset_params(
+            {"ctx": 600_000, "parallel": 2, "gpu_layers": 99}, 262_144
+        )
+        self.assertEqual(over["ctx"], 524_288)
 
     def test_cap_context_value(self) -> None:
         self.assertEqual(cap_context_value(65_000, 40_960), 40_960)
@@ -177,6 +186,57 @@ class ContextLengthTests(unittest.TestCase):
             preset = get_preset(store, "hermes", "Q5_K_M", 1)
             assert preset is not None
             self.assertEqual(preset.params["ctx"], 40960)
+
+    def test_clamp_preset_contexts_allows_parallel_total(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models_path = root / "models.json"
+            presets_path = root / "presets.json"
+            models_path.write_text(
+                json.dumps(
+                    {
+                        "models": {
+                            "qwen": {
+                                "file": "unsloth/model.gguf",
+                                "context_length": 262144,
+                                "active_quant": "Q6",
+                                "quants": {
+                                    "Q6": {
+                                        "filename": "model.gguf",
+                                        "file": "unsloth/model.gguf",
+                                    }
+                                },
+                            }
+                        },
+                        "aliases": {},
+                    }
+                )
+            )
+            presets_path.write_text(
+                json.dumps(
+                    {
+                        "qwen": {
+                            "Q6": {
+                                "1": {
+                                    "name": "p2",
+                                    "params": {
+                                        "ctx": 480000,
+                                        "parallel": 2,
+                                        "gpu_layers": 99,
+                                    },
+                                }
+                            }
+                        },
+                        "_active": {"qwen": {"Q6": 1}},
+                    }
+                )
+            )
+            clamped = clamp_preset_contexts(models_path, presets_path)
+            self.assertEqual(clamped, [])
+            store = load_presets(presets_path)
+            preset = get_preset(store, "qwen", "Q6", 1)
+            assert preset is not None
+            self.assertEqual(preset.params["ctx"], 480000)
 
 
 if __name__ == "__main__":

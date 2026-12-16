@@ -657,10 +657,11 @@ def prepare_launch(
     )
     plan.banner_lines = _banner(plan, params, cfg.notes, cfg.params.get("context_length"))
     model_max = cfg.params.get("context_length")
-    if _present(model_max) and str(model_max).isdigit() and ctx > int(model_max):
+    # context_length is per-slot; total ctx may be parallel × that.
+    if _present(model_max) and str(model_max).isdigit() and per_slot > int(model_max):
         plan.banner_lines.insert(
             0,
-            f"Warning: preset context {ctx} exceeds model max {model_max} — llama-server will cap it.",
+            f"Warning: per-slot context {per_slot} exceeds model max {model_max} — llama-server will cap it.",
         )
     return plan
 
